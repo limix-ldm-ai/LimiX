@@ -27,6 +27,10 @@ from sklearn.decomposition import TruncatedSVD
 from sklearn.model_selection import KFold, StratifiedKFold
 from sklearn.utils.validation import check_is_fitted
 from sklearn.utils import resample
+try:
+    from sklearn.preprocessing._data import _is_constant_feature
+except ImportError:  # private helper; without it fit stays serial
+    _is_constant_feature = None
 
 import hashlib
 from joblib import Parallel, delayed
@@ -242,6 +246,20 @@ class SelectiveInversePipeline(Pipeline):
                     print(f"After reverse RebalanceFeatureDistribution of {name}, there is nan")
         return X
 
+def _yeo_johnson_lambdas(columns: np.ndarray) -> np.ndarray:
+    """Functionality: Yeo-Johnson lambda per column, as RobustPowerTransformer._yeo_johnson_optimize computes it.
+
+    Input:
+        columns: 2-D array, one column per feature.
+
+    Output:
+        np.ndarray: lambda per column (nan where the optimisation failed).
+    """
+    optimizer = RobustPowerTransformer(method="yeo-johnson")
+    with np.errstate(invalid="ignore"):
+        return np.array([optimizer._yeo_johnson_optimize(column) for column in columns.T], dtype=columns.dtype)
+
+
 class RobustPowerTransformer(PowerTransformer):
     """Functionality: PowerTransformer that can revert columns with bad variance or magnitude, and clip overflow to finite training bounds.
 
@@ -263,6 +281,9 @@ class RobustPowerTransformer(PowerTransformer):
         copy: bool = True,
         var_tolerance: float = 1e-3,
         max_abs_value: float = 100,
+        enable_parallel: bool = False,
+        num_jobs: int = 16,
+        parallel_threshold: int = 150_000,
     ) -> None:
         # Keep all PowerTransformer parameters explicit. ColumnTransformer
         # clones child estimators via get_params(); hiding these values in
@@ -276,6 +297,9 @@ class RobustPowerTransformer(PowerTransformer):
             copy: Whether to copy.
             var_tolerance: Variance tolerance.
             max_abs_value: Absolute-value cap.
+            enable_parallel: Fit the per-column Yeo-Johnson lambdas in worker processes.
+            num_jobs: Number of worker processes.
+            parallel_threshold: Minimum n_samples * n_features for the parallel fit.
 
         Output:
             None.
@@ -283,6 +307,9 @@ class RobustPowerTransformer(PowerTransformer):
         super().__init__(method=method, standardize=standardize, copy=copy)
         self.var_tolerance = var_tolerance
         self.max_abs_value = max_abs_value
+        self.enable_parallel = enable_parallel
+        self.num_jobs = num_jobs
+        self.parallel_threshold = parallel_threshold
         self.restore_indices_: np.ndarray | None = None
         self.finite_min_: np.ndarray | None = None
         self.finite_max_: np.ndarray | None = None
@@ -349,6 +376,63 @@ class RobustPowerTransformer(PowerTransformer):
             "contains infinity" in message
             or "too large for dtype('float32')" in message
         )
+
+    def _fit(self, X, y=None, force_transform=False):
+        """Functionality: sklearn's PowerTransformer._fit, with the per-column Yeo-Johnson lambda search spread over worker processes.
+
+        The search is one scalar scipy optimisation per column, run one after the other on a single thread (and it
+        holds the GIL, so threads do not help). On wide inputs, e.g. spectra with thousands of columns, it dominates
+        the preprocessing time. Columns are independent, so the lambdas, and therefore the output, are identical to
+        the serial fit. Falls back to the parent for box-cox, small inputs, or when parallelism is off.
+
+        Input:
+            X: 2-D features.
+            y: Ignored.
+            force_transform: True when called from fit_transform.
+
+        Output:
+            np.ndarray: the transformed (and, if standardize, scaled) copy of X, as in sklearn.
+        """
+        if not (
+            self.enable_parallel
+            and self.method == "yeo-johnson"
+            and _is_constant_feature is not None
+            and self.num_jobs > 1
+        ):
+            return super()._fit(X, y, force_transform)
+        X = self._check_input(X, in_fit=True, check_positive=True)
+        if X.size < self.parallel_threshold:
+            return super()._fit(X, y, force_transform)
+        if not self.copy and not force_transform:
+            X = X.copy()
+
+        n_samples, n_features = X.shape
+        mean = np.mean(X, axis=0, dtype=np.float64)
+        var = np.var(X, axis=0, dtype=np.float64)
+        constant = np.array(
+            [_is_constant_feature(var[i], mean[i], n_samples) for i in range(n_features)], dtype=bool
+        )
+        todo = np.flatnonzero(~constant)
+
+        self.lambdas_ = np.ones(n_features, dtype=X.dtype)  # lambda=1 is the identity: constant columns stay unchanged
+        if todo.size:
+            chunks = np.array_split(todo, min(self.num_jobs, todo.size))
+            results = Parallel(n_jobs=len(chunks), backend="loky")(
+                delayed(_yeo_johnson_lambdas)(X[:, chunk]) for chunk in chunks
+            )
+            self.lambdas_[todo] = np.concatenate(results)
+
+        if self.standardize or force_transform:
+            with np.errstate(invalid="ignore"):
+                for i in todo:
+                    X[:, i] = self._yeo_johnson_transform(X[:, i], self.lambdas_[i])
+        if self.standardize:
+            self._scaler = StandardScaler(copy=False).set_output(transform="default")
+            if force_transform:
+                X = self._scaler.fit_transform(X)
+            else:
+                self._scaler.fit(X)
+        return X
 
     def fit(self, X, y=None):
         """Functionality: Record finite bounds and fit the parent PowerTransformer.
@@ -2042,7 +2126,11 @@ class RebalanceFeatureDistribution(BasePreprocess):
             
                 sworker = SelectiveInversePipeline(
                                 steps=[
-                                    ("power_transformer", RobustPowerTransformer(standardize=True)),
+                                    ("power_transformer", RobustPowerTransformer(
+                                        standardize=True,
+                                        enable_parallel=self.enable_parallel,
+                                        num_jobs=self.num_jobs,
+                                    )),
                                     ("inf_to_nan_1", FunctionTransformer(
                                                         func=self._nan_to_num_keep_nan,
                                                         inverse_func=self._identity_transform,
