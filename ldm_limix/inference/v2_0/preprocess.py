@@ -8,6 +8,7 @@ import torch
 import unicodedata
 import warnings
 import scipy
+import scipy.stats
 from typing_extensions import override
 from typing import Literal, Any
 from sklearn.compose import ColumnTransformer
@@ -423,9 +424,14 @@ class RobustPowerTransformer(PowerTransformer):
             self.lambdas_[todo] = np.concatenate(results)
 
         if self.standardize or force_transform:
+            # Same transform the parent's _fit uses: the _yeo_johnson_transform method up to scikit-learn 1.8,
+            # scipy.stats.yeojohnson from 1.9 on (the method no longer exists there).
+            transform_function = (
+                self._yeo_johnson_transform if hasattr(PowerTransformer, "_yeo_johnson_transform") else scipy.stats.yeojohnson
+            )
             with np.errstate(invalid="ignore"):
                 for i in todo:
-                    X[:, i] = self._yeo_johnson_transform(X[:, i], self.lambdas_[i])
+                    X[:, i] = transform_function(X[:, i], self.lambdas_[i])
         if self.standardize:
             self._scaler = StandardScaler(copy=False).set_output(transform="default")
             if force_transform:
